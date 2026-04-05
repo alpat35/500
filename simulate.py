@@ -2,6 +2,7 @@ import time
 from engine import GameEngine
 from players.random_bot import RandomBot
 from players.atf_bot import ATFBot
+from players.trickster_bot import TricksterBot
 
 def simulate_games(player_types, num_games=1000):
     engine = GameEngine()
@@ -42,9 +43,10 @@ def simulate_games(player_types, num_games=1000):
     print(f"Execution Time: {end_time - start_time:.2f} seconds")
 
 if __name__ == "__main__":
-    print("Running Random vs Random...")
-    simulate_games([RandomBot, RandomBot, RandomBot, RandomBot], 1000)
-    print("\nRunning ATF vs Random...")
-    simulate_games([ATFBot, RandomBot, ATFBot, RandomBot], 1000)
-    print("\nRunning ATF vs ATF...")
-    simulate_games([ATFBot, ATFBot, ATFBot, ATFBot], 1000)
+    num_games = 500 # Slightly fewer for speed
+    print(f"Running Trickster vs Random ({num_games} games)...")
+    simulate_games([TricksterBot, RandomBot, TricksterBot, RandomBot], num_games)
+    print(f"\nRunning Trickster vs ATF ({num_games} games)...")
+    simulate_games([TricksterBot, ATFBot, TricksterBot, ATFBot], num_games)
+    print(f"\nRunning ATF vs Random ({num_games} games)...")
+    simulate_games([ATFBot, RandomBot, ATFBot, RandomBot], num_games)

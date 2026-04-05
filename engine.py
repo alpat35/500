@@ -132,7 +132,7 @@ class Observation:
     def __init__(self, hand: List[Card], team_scores: Tuple[int, int], bid_history: List[Tuple[int, Optional[Bid]]], 
                  trick_history: List[List[Tuple[int, Card]]], current_trick: List[Tuple[int, Card]],
                  contract: Optional[Bid], contract_winner: Optional[int], kitty: Optional[List[Card]] = None, 
-                 discards: Optional[List[Card]] = None, player_index: int = 0):
+                 discards: Optional[List[Card]] = None, player_index: int = 0, exposed_hand: Optional[List[Card]] = None):
         self.hand = hand
         self.team_scores = team_scores
         self.bid_history = bid_history
@@ -143,6 +143,7 @@ class Observation:
         self.kitty = kitty
         self.discards = discards
         self.player_index = player_index
+        self.exposed_hand = exposed_hand
 
 def get_card_power(card: Card, trump_suit: Suit, lead_suit: Suit) -> int:
     """Calculates power of a card relative to trumps and lead suit."""
@@ -173,11 +174,16 @@ def get_card_power(card: Card, trump_suit: Suit, lead_suit: Suit) -> int:
     return card.rank.value
 
 class GameEngine:
-    def __init__(self):
+    def __init__(self, on_update=None):
         self.deck = self._create_deck()
         self.team_scores = [0, 0] # Team 0: Players 0 & 2, Team 1: Players 1 & 3
         self.dealer = 0
+        self.on_update = on_update
         self.reset_hand()
+
+    def _notify(self, phase, **kwargs):
+        if self.on_update:
+            self.on_update(phase, **kwargs)
 
     def _create_deck(self) -> List[Card]:
         deck = []
@@ -199,6 +205,7 @@ class GameEngine:
         self.trick_history = []
         self.current_trick = []
         self.discards = [None] * 4
+        self.nominated_joker_suit = Suit.NONE
 
     def deal(self):
         random.shuffle(self.deck)
@@ -228,13 +235,20 @@ class GameEngine:
                 if current_highest is None or b > current_highest:
                     bids.append(b)
         
+        # Misere rules: 
+        # Closed Misere only after a 7-level bid
+        # Open Misere only after an 8-level bid
+        
+        has_7_level = current_highest and current_highest.tricks >= 7
+        has_8_level = current_highest and current_highest.tricks >= 8
+
         # Misere
         closed_m = Bid(0, BidType.CLOSED_MISERE)
-        if current_highest is None or closed_m > current_highest:
+        if has_7_level and (current_highest is None or closed_m > current_highest):
             bids.append(closed_m)
         
         open_m = Bid(0, BidType.OPEN_MISERE)
-        if current_highest is None or open_m > current_highest:
+        if has_8_level and (current_highest is None or open_m > current_highest):
             bids.append(open_m)
             
         return bids
@@ -249,10 +263,7 @@ class GameEngine:
         
         # Handle special Joker lead in No Trumps
         if self.contract.bid_type == BidType.NO_TRUMPS and lead_card.rank == Rank.JOKER:
-            # Joker lead in NT nominated a suit. The engine should have recorded this nomination.
-            # For simplicity in the interface, we'll assume the lead card's suit is the nominated suit.
-            # (In reality, we need to track what was nominated).
-            lead_suit = lead_card.suit
+            lead_suit = self.nominated_joker_suit
         else:
             lead_suit = lead_card.get_effective_suit(trump_suit)
 
@@ -279,15 +290,14 @@ class GameEngine:
             legal = self.get_legal_moves(current_p)
             
             # Joker nomination in No Trump if leading
-            nominated_suit = Suit.NONE
             move = players[current_p].make_move(obs, legal)
             
             if self.contract.bid_type == BidType.NO_TRUMPS and move.rank == Rank.JOKER and i == 0:
-                nominated_suit = players[current_p].nominate_joker_suit(obs)
-                move.suit = nominated_suit # Temporarily set suit for engine logic
+                self.nominated_joker_suit = players[current_p].nominate_joker_suit(obs)
 
             self.hands[current_p].remove(move)
             self.current_trick.append((current_p, move))
+            self._notify("move", player=current_p, card=move)
             
         self.trick_history.append(self.current_trick)
 
@@ -296,7 +306,7 @@ class GameEngine:
         lead_player, lead_card = trick[0]
         
         if self.contract.bid_type == BidType.NO_TRUMPS and lead_card.rank == Rank.JOKER:
-            lead_suit = lead_card.suit # Nominated suit
+            lead_suit = self.nominated_joker_suit
         else:
             lead_suit = lead_card.get_effective_suit(trump_suit)
             
@@ -315,6 +325,10 @@ class GameEngine:
         kitty = self.kitty if player_index == self.contract_winner else None
         discards = self.discards[player_index] if player_index == self.contract_winner else None
         
+        exposed_hand = None
+        if self.contract and self.contract.bid_type == BidType.OPEN_MISERE:
+            exposed_hand = self.hands[self.contract_winner][:]
+
         return Observation(
             hand=self.hands[player_index][:],
             team_scores=team_scores,
@@ -325,7 +339,8 @@ class GameEngine:
             contract_winner=self.contract_winner,
             kitty=kitty,
             discards=discards,
-            player_index=player_index
+            player_index=player_index,
+            exposed_hand=exposed_hand
         )
 
     def run_hand(self, players):
@@ -354,29 +369,37 @@ class GameEngine:
                 self.contract_winner = bidder
                 self.bid_history.append((bidder, bid))
             
+            self._notify("bid", bidder=bidder, bid=bid)
+
             if all(not b for b in active_bidders) and highest_bid is None:
                 # All pass
+                self._notify("all_pass")
                 self.dealer = (self.dealer + 1) % 4
                 return
             
             bidder = (bidder + 1) % 4
         
         self.contract = highest_bid
+        self._notify("contract_set", contract=self.contract, winner=self.contract_winner)
         
         # Kitty
-        obs = self.get_observation(self.contract_winner)
         self.hands[self.contract_winner].extend(self.kitty)
+        obs = self.get_observation(self.contract_winner)
+        self._notify("kitty_taken", player=self.contract_winner, kitty=self.kitty)
         discards = players[self.contract_winner].discard_kitty(obs)
         for d in discards:
             self.hands[self.contract_winner].remove(d)
         self.discards[self.contract_winner] = discards
+        self._notify("kitty_discarded", player=self.contract_winner)
         
         # Play 10 tricks
-        for _ in range(10):
+        for i in range(10):
             self.play_trick(players)
+            self._notify("trick_end", winner=self.determine_trick_winner(self.trick_history[-1]))
             
         # Scoring
         self.calculate_score()
+        self._notify("hand_end", scores=self.team_scores)
         self.dealer = (self.dealer + 1) % 4
 
     def calculate_score(self):

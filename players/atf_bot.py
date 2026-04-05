@@ -12,84 +12,117 @@ class ATFBot(Player):
         self.unplayed_trumps = set()
 
     def _reset_tracking(self, observation: Observation):
+        # Only re-scan if history length changed
+        history_len = len(observation.bid_history)
+        if hasattr(self, "_last_history_len") and self._last_history_len == history_len:
+            return
+            
         self.known_aces = {i: set() for i in range(4)}
         self.known_joker = None
         self.voids = [set() for _ in range(4)]
-        self.unplayed_trumps = set() # Will be populated if contract set
+        self.unplayed_trumps = set()
         
-        # Parse bid history to find known cards
-        # ATF Bidding: 6S=AS, 6C=AC, 6D=AD, 6H=AH, 6NT=Joker
-        # This is the simplified version. 
-        # Reality: 6S (AS), 6C (AC, denied AS), 6D (AD, denied AS/AC), 6H (AH, denied all others), 6NT (Joker, denied all Aces)
+        partner_idx = (observation.player_index + 2) % 4
         
-        ace_suits = [Suit.SPADES, Suit.CLUBS, Suit.DIAMONDS, Suit.HEARTS]
-        
-        current_ace_ptr = 0
         for bidder, bid in observation.bid_history:
             if bid is None: continue
-            if bid.tricks == 6:
-                if bid.bid_type == BidType.SUIT:
-                    suit_idx = ace_suits.index(bid.suit)
-                    self.known_aces[bidder].add(bid.suit)
-                elif bid.bid_type == BidType.NO_TRUMPS:
-                    self.known_joker = bidder
-            elif bid.tricks == 7:
-                # 7-level responses if bid was higher
-                pass # TODO: Implement complex response logic if needed
+            
+            # Spirit of ATF: ONLY trust partner to be following the sequence
+            if bidder == partner_idx:
+                if bid.tricks == 6:
+                    if bid.bid_type == BidType.SUIT:
+                        self.known_aces[bidder].add(bid.suit)
+                    elif bid.bid_type == BidType.NO_TRUMPS:
+                        self.known_joker = bidder
+                elif bid.tricks == 7:
+                    if bid.bid_type == BidType.SUIT:
+                        self.known_aces[bidder].add(bid.suit)
+        
+        self._last_history_len = history_len
 
     def make_bid(self, observation: Observation, legal_bids: List[Bid]) -> Optional[Bid]:
-        # Implementation of 2.1 Standard Key-Card Bidding
-        ace_suits = {Suit.SPADES: Rank.ACE, Suit.CLUBS: Rank.ACE, Suit.DIAMONDS: Rank.ACE, Suit.HEARTS: Rank.ACE}
-        my_aces = [s for s, r in ace_suits.items() if any(c.suit == s and c.rank == r for c in observation.hand)]
+        self._reset_tracking(observation)
+        
+        # Performance optimization: pre-calculate hand properties
+        hand_set = set(observation.hand)
+        ace_suits = [Suit.SPADES, Suit.CLUBS, Suit.DIAMONDS, Suit.HEARTS]
+        my_aces = [s for s in ace_suits if any(c.suit == s and c.rank == Rank.ACE for c in observation.hand)]
         has_joker = any(c.rank == Rank.JOKER for c in observation.hand)
-        
-        # Find the first key card we have that hasn't been denied
-        # ATF Order: Spades -> Clubs -> Diamonds -> Hearts -> No Trumps
         ordered_suits = [Suit.SPADES, Suit.CLUBS, Suit.DIAMONDS, Suit.HEARTS]
+        partner = (observation.player_index + 2) % 4
         
-        # Check what has been denied by previous bidders
+        # Determine current highest bid
+        highest_bid = None
+        highest_bidder = -1
+        for p, b in observation.bid_history:
+            if b and (highest_bid is None or b > highest_bid):
+                highest_bid = b
+                highest_bidder = p
+
+        # 2. Strategic Defensive Passing (Anti-Trickster Logic)
+        if highest_bidder != -1 and highest_bidder % 2 != observation.player_index % 2:
+            # Opponent has the high bid. 
+            # If they are near 500, check if we can bust them.
+            opp_score = observation.team_scores[highest_bidder % 2]
+            if opp_score >= 380: # Threatening "front door"
+                # If we have the Joker or both Bowers in their trump suit, we might want to let them fail
+                trump = highest_bid.suit if highest_bid.bid_type in [BidType.SUIT, BidType.NO_TRUMPS] else Suit.NONE
+                stoppers = 0
+                if has_joker: stoppers += 1
+                if trump != Suit.NONE:
+                    rb = any(c.rank == Rank.JACK and c.suit == trump for c in observation.hand)
+                    lb = any(c.rank == Rank.JACK and c.suit == trump.other_of_color() for c in observation.hand)
+                    if rb: stoppers += 1
+                    if lb: stoppers += 1
+                
+                # If we have 2+ stoppers, we are 100% confident we can bust their bid. 
+                # Letting them bid and go down -240 or more is better than us bidding and risking failure.
+                if stoppers >= 2:
+                    return None
+
+        # 3. Standard Key-Card Bidding
         denied_suits = set()
         for bidder, bid in observation.bid_history:
-            if bid and bid.tricks == 6:
+            if bidder == partner and bid and bid.tricks == 6:
                 if bid.bid_type == BidType.SUIT:
                     idx = ordered_suits.index(bid.suit)
                     denied_suits.update(ordered_suits[:idx])
                 elif bid.bid_type == BidType.NO_TRUMPS:
                     denied_suits.update(ordered_suits)
 
-        # 1. Key Card Bidding
         for s in ordered_suits:
             if s in my_aces and s not in denied_suits:
-                # Can we bid 6 of this?
-                target = Bid(6, BidType.SUIT, s)
-                if any(b.tricks == 6 and b.suit == s for b in legal_bids):
-                    return target
-                # If 6 is taken, try 7
-                target = Bid(7, BidType.SUIT, s)
-                if any(b.tricks == 7 and b.suit == s for b in legal_bids):
-                    return target
+                for t in [6, 7]:
+                    target = Bid(t, BidType.SUIT, s)
+                    if any(b.tricks == t and b.suit == s for b in legal_bids):
+                        return target
 
         if has_joker and all(s in denied_suits or s not in my_aces for s in ordered_suits):
-            target = Bid(6, BidType.NO_TRUMPS, Suit.NONE)
-            if any(b.tricks == 6 and b.suit == Suit.NONE for b in legal_bids):
-                return target
-            target = Bid(7, BidType.NO_TRUMPS, Suit.NONE)
-            if any(b.tricks == 7 and b.suit == Suit.NONE for b in legal_bids):
-                return target
+            for t in [6, 7]:
+                target = Bid(t, BidType.NO_TRUMPS, Suit.NONE)
+                if any(b.tricks == t and b.suit == Suit.NONE for b in legal_bids):
+                    return target
 
-        # 2. Keep Alive (2.3)
-        partner = (observation.player_index + 2) % 4
+        # 4. Keep Alive (2.3)
         partner_bid = next((b for p, b in reversed(observation.bid_history) if p == partner and b), None)
         if partner_bid and partner_bid.tricks == 6:
-            # If I have nothing, bid 7 of partner's suit
-            target = Bid(7, partner_bid.bid_type == BidType.NO_TRUMPS and BidType.NO_TRUMPS or BidType.SUIT, partner_bid.suit)
+            target = Bid(7, partner_bid.bid_type if partner_bid.bid_type != BidType.SUIT else BidType.SUIT, partner_bid.suit)
             if any(b.tricks == 7 and b.suit == partner_bid.suit for b in legal_bids):
                 return target
 
-        # 3. Sacrifice Bidding (2.4)
-        # TODO: Implement if scoreboard is threatening
+        # 5. Sacrifice Bidding (2.4)
+        if highest_bidder != -1 and highest_bidder % 2 != observation.player_index % 2:
+            opp_score = observation.team_scores[highest_bidder % 2]
+            if opp_score + highest_bid.points >= 500:
+                # Opponents will win if they make this contract. 
+                # If we can overbid them, do it even if we fail. 
+                # Better to go down -240 than to lose the game.
+                # Try to find any legal bid that is higher.
+                if legal_bids:
+                    # Pick the lowest possible overbid to minimize point loss
+                    return legal_bids[0]
         
-        return None # Pass
+        return None
 
     def discard_kitty(self, observation: Observation) -> List[Card]:
         # 3. Kitty Management
@@ -153,7 +186,24 @@ class ATFBot(Player):
 
     def _lead_strategy(self, observation: Observation, legal_moves: List[Card], trump_suit: Suit) -> Card:
         # 4.2 Leading and Synergy
+        exposed_hand = observation.exposed_hand
         
+        # If defending against Misere, target the winner
+        if exposed_hand and observation.player_index % 2 != observation.contract_winner % 2:
+            # Similar to Trickster, find cards they MUST take
+            exposed_by_suit = {}
+            for c in exposed_hand:
+                s = c.get_effective_suit(trump_suit)
+                if s not in exposed_by_suit: exposed_by_suit[s] = []
+                exposed_by_suit[s].append(c)
+            
+            # Sort by their length
+            for s in sorted(exposed_by_suit.keys(), key=lambda x: len(exposed_by_suit[x]), reverse=True):
+                suit_moves = [c for c in legal_moves if c.get_effective_suit(trump_suit) == s]
+                if suit_moves:
+                    # Lead high to force them to take it
+                    return max(suit_moves, key=lambda x: get_card_power(x, trump_suit, s))
+
         # If calling team, draw trumps early (Joker, then RB, then LB)
         is_calling_team = (observation.player_index % 2 == observation.contract_winner % 2)
         if is_calling_team:
